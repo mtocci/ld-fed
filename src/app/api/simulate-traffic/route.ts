@@ -20,7 +20,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import { initializeLDClient, initializeAIClient } from '@/lib/launchdarkly/server';
+import { ldClientsPromise } from '@/lib/launchdarkly/server';
 import {
   generateAPIOutcome,
   getAPISuccessRate,
@@ -110,12 +110,12 @@ export async function POST(request: NextRequest) {
       ...(customAttributes || {})
     };
 
-    // Get LaunchDarkly client
-    const ldClient = await initializeLDClient();
+    // Get LaunchDarkly clients
+    const { ldClient, aiClient } = await ldClientsPromise;
 
     // Route to appropriate simulation based on type
     if (simulationType === 'ai-config') {
-      return await handleAIConfigSimulation(ldClient, ldContext, userKey);
+      return await handleAIConfigSimulation(ldClient, aiClient, ldContext, userKey);
     } else {
       return await handleAPIVersionSimulation(ldClient, ldContext, userKey);
     }
@@ -204,14 +204,17 @@ async function handleAPIVersionSimulation(
  */
 async function handleAIConfigSimulation(
   ldClient: any,
+  aiClient: any,
   ldContext: any,
   userKey: string
 ) {
   // Get AI Config for this user
-  const aiClient = await initializeAIClient();
   const aiConfigKey = process.env.LAUNCHDARKLY_AI_CONFIG_KEY || 'bedrock-chat';
   const aiConfig = await aiClient.config(aiConfigKey, ldContext, {
-    enabled: true
+    enabled: true,
+    model: {
+      name: 'anthropic.claude-3-5-sonnet-20241022-v2:0'
+    }
   });
 
   // Extract variant information

@@ -1,23 +1,37 @@
 /**
- * LaunchDarkly Server-Side SDK with AI Config Support
+ * LaunchDarkly Server-Side SDK Singleton
  *
- * Similar to the devrel-agents-tutorial's config_manager.py but for Next.js.
- * Provides server-side AI Config evaluation for dynamic model control.
+ * This module ensures that a single instance of the LaunchDarkly client is created
+ * and reused throughout the application, which is crucial for stability in
+ * Next.js development environments with Hot Module Reloading (HMR).
  */
 
-import * as ld from '@launchdarkly/node-server-sdk';
+import { init, LDClient, LDContext, basicLogger } from '@launchdarkly/node-server-sdk';
 import { initAi, LDAIClient } from '@launchdarkly/server-sdk-ai';
-import type { AIConfigData } from '@launchdarkly/server-sdk-ai/dist/src/api';
 
-let ldClient: ld.LDClient | null = null;
-let aiClient: LDAIClient | null = null;
+// Type definition for the singleton object
+interface LDClients {
+  ldClient: LDClient;
+  aiClient: LDAIClient;
+  isInitialized: boolean;
+}
+
+// Use a global variable to hold the client singleton.
+// This is the key to preserving the client instance across HMR reloads.
+declare const global: {
+  __ldClients?: LDClients;
+};
 
 /**
- * Initialize LaunchDarkly server-side client (singleton pattern)
+ * Initializes and returns the LaunchDarkly clients (standard and AI).
+ * It creates a single instance and caches it in a global variable.
+ *
+ * @returns A promise that resolves to the initialized clients.
  */
-export async function initializeLDClient(): Promise<ld.LDClient> {
-  if (ldClient && ldClient.initialized()) {
-    return ldClient;
+async function getClients(): Promise<LDClients> {
+  // If the singleton is already initialized, return it.
+  if (global.__ldClients && global.__ldClients.isInitialized) {
+    return global.__ldClients;
   }
 
   const sdkKey = process.env.LAUNCHDARKLY_SDK_KEY;
@@ -25,93 +39,78 @@ export async function initializeLDClient(): Promise<ld.LDClient> {
     throw new Error('LAUNCHDARKLY_SDK_KEY environment variable is required');
   }
 
-  // Initialize LaunchDarkly client with FED instance URLs
-  ldClient = ld.init(sdkKey, {
+  console.log('Initializing new LaunchDarkly server-side clients...');
+
+  // 1. Initialize the standard LaunchDarkly client
+  const ldClient = init(sdkKey, {
     baseUri: 'https://sdk.launchdarkly.us',
     streamUri: 'https://stream.launchdarkly.us',
     eventsUri: 'https://events.launchdarkly.us',
-    logger: ld.basicLogger({
+    logger: basicLogger({
       level: process.env.NODE_ENV === 'production' ? 'info' : 'debug',
-      destination: console.log
-    })
+    }),
   });
 
-  // Wait for initialization
-  await ldClient.waitForInitialization({ timeout: 10 });
+  try {
+    // 2. Wait for the client to be ready
+    await ldClient.waitForInitialization({ timeout: 10 });
+    console.log('✓ LaunchDarkly server SDK initialized');
 
-  console.log('✓ LaunchDarkly server SDK initialized');
+    // 3. Initialize the AI client using the standard client
+    const aiClient = initAi(ldClient);
+    console.log('✓ LaunchDarkly AI Client initialized');
 
-  return ldClient;
-}
+    // 4. Store the initialized clients in the global singleton
+    global.__ldClients = {
+      ldClient,
+      aiClient,
+      isInitialized: true,
+    };
 
-/**
- * Initialize AI Client (singleton pattern)
- */
-export async function initializeAIClient(): Promise<LDAIClient> {
-  if (aiClient) {
-    return aiClient;
+    return global.__ldClients;
+  } catch (err) {
+    console.error('LaunchDarkly client initialization failed:', err);
+    // Ensure we don't cache a failed initialization attempt
+    if (global.__ldClients) {
+      global.__ldClients.isInitialized = false;
+    }
+    throw err;
   }
-
-  const client = await initializeLDClient();
-  aiClient = initAi(client);
-
-  console.log('✓ LaunchDarkly AI Client initialized');
-
-  return aiClient;
 }
 
+// Export a promise that resolves to the clients.
+// This allows different parts of the app to await the same initialization.
+export const ldClientsPromise = getClients();
+
+// Infer the type of the config object from the SDK's return type.
+export type AIConfig = Awaited<ReturnType<LDAIClient['config']>>;
+
 /**
- * Get AI Config for a specific user context
+ * Get AI Config for a specific context.
  *
  * @param configKey - AI Config key (e.g., 'bedrock-chat')
- * @param userContext - User context for targeting
- * @returns AI Config with model, parameters, and prompt
+ * @param context - The LaunchDarkly context for evaluation.
+ * @returns AI Config with model and parameters.
  */
 export async function getAIConfig(
   configKey: string,
-  userContext: { key: string; [key: string]: any }
-): Promise<AIConfigData | null> {
+  context: LDContext,
+): Promise<AIConfig> {
   try {
-    const client = await initializeAIClient();
+    const { aiClient } = await ldClientsPromise;
 
-    // Build LaunchDarkly context
-    const context: ld.LDContext = {
-      kind: 'user',
-      key: userContext.key,
-      ...userContext
-    };
-
-    // Get AI Config
-    const config = await client.config(configKey, context, {
+    // The SDK expects the model in the default config to be an object.
+    const defaultConfig = {
       enabled: true,
       model: {
-        name: 'anthropic.claude-3-5-sonnet-20241022-v2:0'
+        name: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
       },
-      prompt: []
-    });
+    };
 
-    console.log(`AI Config '${configKey}' evaluated:`, {
-      enabled: config.enabled,
-      model: config.model?.name,
-      hasPrompt: config.prompt && config.prompt.length > 0
-    });
-
+    const config = await aiClient.config(configKey, context, defaultConfig);
     return config;
-  } catch (error) {
-    console.error(`Error getting AI Config '${configKey}':`, error);
-    return null;
-  }
-}
-
-/**
- * Close LaunchDarkly clients gracefully
- */
-export async function closeLDClients(): Promise<void> {
-  if (ldClient) {
-    await ldClient.flush();
-    await ldClient.close();
-    ldClient = null;
-    aiClient = null;
-    console.log('✓ LaunchDarkly clients closed');
+  } catch (err) {
+    console.error(`Error getting AI config for key "${configKey}":`, err);
+    throw err;
   }
 }

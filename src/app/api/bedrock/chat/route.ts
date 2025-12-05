@@ -10,11 +10,20 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
+import { v4 as uuidv4 } from 'uuid';
 import {
   initializeBedrockSession,
-  ensureBedrockInferenceProfile
+  ensureBedrockInferenceProfile,
 } from '@/lib/bedrock/auth';
-import { getAIConfig } from '@/lib/launchdarkly/server';
+import { getAIConfig, AIConfig, ldClientsPromise } from '@/lib/launchdarkly/server';
+import {
+  getProviderFromModelId,
+  buildBedrockPayload,
+  parseBedrockResponse
+} from '@/lib/bedrock/models';
+
+// NOTE: The specific interfaces for Anthropic are no longer needed here,
+// as the logic is now generalized in the 'models' utility.
 
 export interface BedrockChatRequest {
   prompt: string;
@@ -55,10 +64,12 @@ export interface BedrockChatResponse {
  * }
  */
 export async function POST(request: NextRequest) {
+  console.log('\n--- New Bedrock Chat Request ---');
   try {
-    // Parse request body
+    // 1. Log and Parse Request Body
     const body: BedrockChatRequest = await request.json();
-    const { prompt } = body;
+    console.log('1. Received request body:', JSON.stringify(body, null, 2));
+    const { prompt, systemPrompt: requestSystemPrompt } = body;
 
     if (!prompt) {
       return NextResponse.json(
@@ -67,39 +78,70 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Get AI Config from LaunchDarkly for dynamic model control
-    const aiConfig = await getAIConfig('bedrock-chat', {
-      key: 'anonymous-user'
-    });
+    // 2. Get AI Config from LaunchDarkly
+    // Use a unique user ID for each request to track metrics individually
+    const userId = uuidv4();
+    const context = {
+      kind: 'user' as const,
+      key: userId,
+      anonymous: false, // Explicitly set to false so LaunchDarkly doesn't treat as anonymous
+    };
+    console.log(`2a. Using context key: ${userId}`);
+    const aiConfig = (await getAIConfig('bedrock-chat', context)) as AIConfig;
+    console.log(
+      '2. Fetched AI Config from LaunchDarkly:',
+      // We stringify only the relevant parts to avoid circular structure errors
+      JSON.stringify(
+        {
+          enabled: aiConfig?.enabled,
+          model: aiConfig?.model,
+          prompt: (
+            aiConfig as AIConfig & {
+              prompt?: { role: string; content: string }[];
+            }
+          )?.prompt,
+        },
+        null,
+        2,
+      ),
+    );
 
-    // Extract configuration from AI Config or use defaults
-    let modelId = body.modelId || 'anthropic.claude-3-5-sonnet-20241022-v2:0';
-    let maxTokens = body.maxTokens || 1024;
-    let temperature = body.temperature || 0.7;
-    let systemPrompt = body.systemPrompt;
+    // --- Start of Dynamic Model Configuration ---
 
-    if (aiConfig && aiConfig.enabled) {
-      // Use AI Config values if available
+    // Set default values
+    let modelId = 'amazon.titan-text-express-v1';
+    let maxTokens = 1024;
+    let temperature = 0.7;
+    let systemPrompt = requestSystemPrompt; // Use system prompt from request by default
+
+    // Override with values from LaunchDarkly AI Config if available and enabled
+    if (aiConfig?.enabled) {
       if (aiConfig.model?.name) {
         modelId = aiConfig.model.name;
-        console.log(`Using model from AI Config: ${modelId}`);
       }
       if (aiConfig.model?.parameters) {
-        const params = aiConfig.model.parameters as any;
+        const params = aiConfig.model.parameters as {
+          maxTokens?: number;
+          temperature?: number;
+        };
         if (params.maxTokens) maxTokens = params.maxTokens;
         if (params.temperature !== undefined) temperature = params.temperature;
       }
-      // Extract system prompt from AI Config messages
-      if (aiConfig.prompt && aiConfig.prompt.length > 0) {
-        const systemMessage = aiConfig.prompt.find((msg: any) => msg.role === 'system');
-        if (systemMessage) {
-          systemPrompt = systemMessage.content;
-          console.log('Using system prompt from AI Config');
+      // The 'prompt' property in AIConfig is for defining system prompts
+      const ldSystemPrompt = (
+        aiConfig as AIConfig & {
+          prompt?: { role: string; content: string }[];
         }
+      ).prompt?.find(p => p.role === 'system')?.content;
+
+      if (ldSystemPrompt) {
+        systemPrompt = ldSystemPrompt;
+        console.log('Using system prompt from AI Config');
       }
-    } else {
-      console.log('AI Config not available, using defaults');
     }
+    console.log(`3. Determined modelId to use: ${modelId}`);
+
+    // --- End of Dynamic Model Configuration ---
 
     // Initialize Bedrock session
     const session = await initializeBedrockSession();
@@ -113,34 +155,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Ensure model ID is in inference profile format
+    // Ensure model ID has the correct inference profile format
     const correctedModelId = ensureBedrockInferenceProfile(modelId);
 
-    console.log(`Invoking Bedrock model: ${correctedModelId}`);
-    console.log(`Prompt length: ${prompt.length} chars`);
+    // Get the provider from the model ID
+    const provider = getProviderFromModelId(correctedModelId);
+    console.log(
+      `4. Detected provider: '${provider}' for modelId: '${correctedModelId}'`,
+    );
 
-    // Build request body for Anthropic Claude models
-    const requestBody: any = {
-      anthropic_version: 'bedrock-2023-05-31',
-      max_tokens: maxTokens,
-      temperature,
-      messages: [
+    if (provider === 'unknown') {
+      return NextResponse.json(
         {
-          role: 'user',
-          content: prompt
-        }
-      ]
-    };
-
-    // Add system prompt if provided
-    if (systemPrompt) {
-      requestBody.system = systemPrompt;
+          error: 'Unsupported model provider',
+          details: `The model ID "${correctedModelId}" does not belong to a supported provider.`
+        },
+        { status: 400 }
+      );
     }
+
+    // 5. Build the provider-specific payload
+    const bedrockPayload = buildBedrockPayload(provider, correctedModelId, {
+      prompt,
+      maxTokens,
+      temperature,
+      systemPrompt
+    });
+    console.log('5. Built Bedrock payload:', bedrockPayload);
 
     // Invoke Bedrock model
     const command = new InvokeModelCommand({
       modelId: correctedModelId,
-      body: JSON.stringify(requestBody),
+      body: bedrockPayload,
       contentType: 'application/json',
       accept: 'application/json'
     });
@@ -149,61 +195,111 @@ export async function POST(request: NextRequest) {
     const response = await session.bedrockClient.send(command);
     const duration = Date.now() - startTime;
 
-    // Parse response body
-    const responseBody = JSON.parse(new TextDecoder().decode(response.body));
+    // 6. Decode and parse the response body
+    const responseBodyString = new TextDecoder().decode(response.body);
+    console.log('6. Received raw response from Bedrock:', responseBodyString);
+    const responseBody = JSON.parse(responseBodyString);
 
-    console.log(`Bedrock response received in ${duration}ms`);
-    console.log(`Input tokens: ${responseBody.usage?.input_tokens || 0}`);
-    console.log(`Output tokens: ${responseBody.usage?.output_tokens || 0}`);
+    // 7. Parse the provider-specific response
+    const parsedResponse = parseBedrockResponse(provider, responseBody, correctedModelId);
+    console.log('7. Parsed response successfully.');
 
-    // Extract content from response
-    const content = responseBody.content?.[0]?.text || '';
+    // 8. Track AI metrics using AI Config's tracker (populates Monitoring tab)
+    try {
+      if (aiConfig?.tracker) {
+        // Debug: Inspect the tracker object
+        console.log('📊 Tracker object inspection:');
+        console.log('  - Tracker type:', typeof aiConfig.tracker);
+        console.log('  - Tracker methods:', Object.keys(aiConfig.tracker));
+        console.log('  - Has trackDuration?', typeof aiConfig.tracker.trackDuration);
+        console.log('  - Has trackTokens?', typeof aiConfig.tracker.trackTokens);
 
-    // Return formatted response
+        // Use the tracker from the AI Config - this automatically associates
+        // metrics with the specific variation (model) that was used
+        console.log('📊 Tracking metrics...');
+
+        aiConfig.tracker.trackDuration(duration);
+        console.log(`  ✓ Duration tracked: ${duration}ms`);
+
+        aiConfig.tracker.trackTokens({
+          total: parsedResponse.usage.inputTokens + parsedResponse.usage.outputTokens,
+          input: parsedResponse.usage.inputTokens,
+          output: parsedResponse.usage.outputTokens,
+        });
+        console.log(`  ✓ Tokens tracked: ${parsedResponse.usage.inputTokens + parsedResponse.usage.outputTokens} total (${parsedResponse.usage.inputTokens} in, ${parsedResponse.usage.outputTokens} out)`);
+
+        aiConfig.tracker.trackSuccess();
+        console.log('  ✓ Success tracked');
+
+        // Debug: Check tracker's internal state
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const trackerInternal = aiConfig.tracker as any;
+        console.log('📋 Tracker internals:');
+        console.log('  - Config Key:', trackerInternal._configKey);
+        console.log('  - Variation Key:', trackerInternal._variationKey);
+        console.log('  - Version:', trackerInternal._version);
+        console.log('  - Model Name:', trackerInternal._modelName);
+        console.log('  - Context:', JSON.stringify(trackerInternal._context));
+
+        // Explicitly flush events to LaunchDarkly to ensure immediate delivery
+        const { ldClient } = await ldClientsPromise;
+        console.log('🚀 Flushing events to LaunchDarkly...');
+
+        await ldClient.flush();
+        console.log('✅ Events flushed successfully - metrics should appear in LaunchDarkly');
+      } else {
+        console.warn('⚠️ AI Config tracker not available - metrics will not be tracked');
+        console.warn('AI Config object:', JSON.stringify(aiConfig, null, 2));
+      }
+    } catch (trackError) {
+      // Don't fail the request if tracking fails
+      console.error('❌ Failed to track AI metrics to LaunchDarkly:', trackError);
+      if (trackError instanceof Error) {
+        console.error('Error stack:', trackError.stack);
+      }
+    }
+
+    // Return the standardized response
     return NextResponse.json({
-      content,
+      content: parsedResponse.content,
       modelId: correctedModelId,
-      usage: {
-        inputTokens: responseBody.usage?.input_tokens || 0,
-        outputTokens: responseBody.usage?.output_tokens || 0
-      },
+      usage: parsedResponse.usage,
       durationMs: duration
-    } as BedrockChatResponse & { durationMs: number });
-
-  } catch (error) {
-    console.error('Bedrock API error:', error);
-
-    const errorMessage = error instanceof Error ? error.message : String(error);
-
-    // Provide helpful error messages
-    if (errorMessage.includes('ExpiredToken') || errorMessage.includes('security token')) {
-      return NextResponse.json(
-        {
-          error: 'AWS SSO session expired',
-          details: `Run: aws sso login ${process.env.AWS_PROFILE ? `--profile ${process.env.AWS_PROFILE}` : ''}`
-        },
-        { status: 401 }
-      );
+    });
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    console.error('\n--- ERROR in Bedrock Chat API ---');
+    console.error('Error Message:', errorMessage);
+    if (err instanceof Error && err.stack) {
+      console.error('Stack Trace:', err.stack);
     }
+    console.error('---------------------------------');
 
-    if (errorMessage.includes('AccessDenied')) {
-      return NextResponse.json(
-        {
-          error: 'Bedrock access denied',
-          details: 'Request model access in AWS Console: https://console.aws.amazon.com/bedrock'
-        },
-        { status: 403 }
-      );
-    }
+    // Track AI invocation failure using AI Config tracker
+    try {
+      // Try to get the AI Config to track the error
+      const errorUserId = uuidv4();
+      const context = {
+        kind: 'user' as const,
+        key: errorUserId,
+        anonymous: false,
+      };
+      const aiConfig = await getAIConfig('bedrock-chat', context);
 
-    if (errorMessage.includes('ValidationException')) {
-      return NextResponse.json(
-        {
-          error: 'Invalid model ID',
-          details: 'Use inference profile IDs (e.g., us.anthropic.claude-3-5-sonnet-20241022-v2:0)'
-        },
-        { status: 400 }
-      );
+      if (aiConfig?.tracker) {
+        console.log('📊 Tracking error...');
+        aiConfig.tracker.trackError();
+        console.log('  ✓ Error tracked');
+
+        // Flush immediately
+        const { ldClient } = await ldClientsPromise;
+        console.log('🚀 Flushing error event to LaunchDarkly...');
+        await ldClient.flush();
+        console.log('✅ Error event flushed successfully');
+      }
+    } catch (trackError) {
+      // Silently fail - don't let tracking errors mask the original error
+      console.error('❌ Failed to track error:', trackError);
     }
 
     return NextResponse.json(

@@ -162,25 +162,22 @@ export async function validateBedrockAccess(session: BedrockSession) {
 }
 
 /**
- * Ensure model ID is in inference profile format.
+ * Ensures a model ID has the correct inference profile format.
  *
- * Bedrock requires inference profile IDs (with region prefix) for on-demand throughput.
- * This function auto-corrects direct model IDs to inference profiles.
+ * Bedrock requires certain model IDs to have a region prefix for inference profiles.
+ * This function adds the appropriate prefix if missing.
  *
- * Examples:
- * - anthropic.claude-3-7-sonnet-20250219-v1:0 → us.anthropic.claude-3-7-sonnet-20250219-v1:0
- * - us.anthropic.claude-3-5-sonnet-20241022-v2:0 → us.anthropic.claude-3-5-sonnet-20241022-v2:0 (unchanged)
- *
- * @param modelId - Model ID from LaunchDarkly or user input
- * @returns Inference profile ID with region prefix
+ * @param modelId - The model ID (e.g., "anthropic.claude-3-sonnet-v1:0")
+ * @returns The corrected model ID with region prefix (e.g., "us.anthropic.claude-3-sonnet-v1:0")
  */
 export function ensureBedrockInferenceProfile(modelId: string): string {
   // If already has region prefix, return as-is
-  if (/^[a-z]{2}\./.test(modelId)) {
+  if (/^[a-z]{2}(-[a-z]+-\d+)?\./.test(modelId)) {
     return modelId;
   }
 
-  // Determine region prefix
+  // Determine region prefix from environment
+  // Use BEDROCK_INFERENCE_REGION if set, otherwise derive from AWS_REGION
   const inferenceRegion = process.env.BEDROCK_INFERENCE_REGION ||
                          (process.env.AWS_REGION?.split('-')[0]) ||
                          'us';
